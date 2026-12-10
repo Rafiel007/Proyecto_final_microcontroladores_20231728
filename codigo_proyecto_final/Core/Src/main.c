@@ -18,6 +18,7 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "stm32f3xx_hal_conf.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -83,7 +84,8 @@ static void MX_TIM6_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-volatile uint16_t adc_buffer[2];
+volatile uint16_t adc_buffer[2] =  {0U};
+volatile uint8_t adc_listo = 0U;
 uint32_t ultimo_envio_uart = 0;
 uint32_t valor_crudo_umbral = 0;
 uint32_t valor_crudo_temperatura = 0;
@@ -220,17 +222,20 @@ static float NTC_RawACelsius(uint32_t raw_adc)
 
 static void Temp_NTC_ActualizarNoBloqueante(uint32_t ahora_ms)
 {
-  if ((ahora_ms - ultimo_tick_temp) < INTERVALO_TEMP_MS)
+  if (adc_listo != 0U)
   {
-    return;
+    adc_listo = 0U;
+    ultima_temp_c = NTC_RawACelsius(valor_crudo_temperatura);
   }
-  ultimo_tick_temp = ahora_ms;
 
-
-  valor_crudo_umbral = adc_buffer[0];
-  valor_crudo_temperatura = adc_buffer[1];
-  ultima_temp_c = NTC_RawACelsius(valor_crudo_temperatura);
+  if ((ahora_ms - ultimo_tick_temp) >= INTERVALO_TEMP_MS)
+  {
+    ultimo_tick_temp = ahora_ms;
+    (void)HAL_ADC_Start_DMA(&hadc1, (uint32_t *)adc_buffer, 2);
+  }
 }
+
+
 
 /* USER CODE END 0 */
 
@@ -275,6 +280,7 @@ int main(void)
   const char *msg_inicio = "\r\n********* placa en funcionamiento *********\r\n";
   HAL_UART_Transmit(&huart2, (uint8_t *)msg_inicio, strlen(msg_inicio), 100);
 
+  
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -287,7 +293,6 @@ int main(void)
     Temp_NTC_ActualizarNoBloqueante(ahora);
     Ultrasonido_ActualizarNoBloqueante(ahora);
      
-     HAL_ADC_Start_DMA(&hadc1, (uint32_t *)adc_buffer, 2);
 
     if ((ahora - ultimo_envio_uart) >= 1000U)
     {
@@ -580,6 +585,17 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
+{
+  /* USER CODE BEGIN ADC_Callback */
+  if (hadc->Instance == ADC1)
+  {
+    valor_crudo_umbral = adc_buffer[0];
+    valor_crudo_temperatura = adc_buffer[1];
+    adc_listo = 1U;
+  }
+  /* USER CODE END ADC_Callback */
+}
 
 /* USER CODE END 4 */
 
