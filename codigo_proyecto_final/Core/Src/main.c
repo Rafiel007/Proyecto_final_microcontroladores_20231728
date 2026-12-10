@@ -18,6 +18,7 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "stm32f3xx_hal_dac.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -34,8 +35,6 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
-
 
 
 #define UMBRAL_MIN_CM   5.0f
@@ -55,6 +54,9 @@
 #define TIMEOUT_ECHO_US           25000U
 #define MAX_FALLOS_ULTRASONIDO    5U
 
+#define DAC_DIST_MIN_CM   2.0f
+#define DAC_DIST_MAX_CM   200.0f
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -65,6 +67,8 @@
 /* Private variables ---------------------------------------------------------*/
 ADC_HandleTypeDef hadc1;
 DMA_HandleTypeDef hdma_adc1;
+
+DAC_HandleTypeDef hdac;
 
 TIM_HandleTypeDef htim6;
 
@@ -81,6 +85,7 @@ static void MX_DMA_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_ADC1_Init(void);
 static void MX_TIM6_Init(void);
+static void MX_DAC_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -342,6 +347,40 @@ static void Umbral_Actualizar(void)
 }
 
 
+
+static uint16_t Distancia_ADac12Bits(float dist_cm)
+{
+  if (dist_cm <= DAC_DIST_MIN_CM)
+  {
+    return 0U;
+  }
+  if (dist_cm >= DAC_DIST_MAX_CM)
+  {
+    return 4095U;
+  }
+
+  float norm = (dist_cm - DAC_DIST_MIN_CM) / (DAC_DIST_MAX_CM - DAC_DIST_MIN_CM);
+  return (uint16_t)(norm * 4095.0f);
+}
+
+static void DAC_ActualizarDistancia(void)
+{
+  uint16_t valor_dac = 0U;
+
+  if (distancia_valida != 0U)
+  {
+    /* Ejemplo mapeando de 2.0 cm a 200.0 cm -> 0 a 4095 (12 bits) */
+    float dist_lim = ultima_distancia_cm;
+    if (dist_lim < UMBRAL_MIN_CM)   dist_lim = UMBRAL_MIN_CM;
+    if (dist_lim > UMBRAL_MAX_CM) dist_lim = UMBRAL_MAX_CM;
+
+    valor_dac = (uint16_t)(((dist_lim - UMBRAL_MIN_CM) / (UMBRAL_MAX_CM - UMBRAL_MIN_CM)) * 4095.0f);
+  }
+
+  HAL_DAC_SetValue(&hdac, DAC_CHANNEL_1, DAC_ALIGN_12B_R, valor_dac);
+}
+
+
 /* USER CODE END 0 */
 
 /**
@@ -377,11 +416,14 @@ int main(void)
   MX_USART2_UART_Init();
   MX_ADC1_Init();
   MX_TIM6_Init();
+  MX_DAC_Init();
   /* USER CODE BEGIN 2 */
 
   HAL_TIM_Base_Start(&htim6);
  HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED);
 
+ HAL_DAC_Start(&hdac, DAC_CHANNEL_1);
+ 
   const char *msg_inicio = "\r\n********* placa en funcionamiento *********\r\n";
   HAL_UART_Transmit(&huart2, (uint8_t *)msg_inicio, strlen(msg_inicio), 100);
 
@@ -397,10 +439,13 @@ int main(void)
 
     Temp_NTC_ActualizarNoBloqueante(ahora);
     Ultrasonido_ActualizarNoBloqueante(ahora);
+    
+    DAC_ActualizarDistancia();
+    Distancia_ADac12Bits(ultima_distancia_cm);
+
     Umbral_Actualizar();
     Alarma_ActualizarNoBloqueante(ahora);
 
-    
 
     if ((ahora - ultimo_envio_uart) >= 1000U)
     {
@@ -550,6 +595,46 @@ static void MX_ADC1_Init(void)
   /* USER CODE BEGIN ADC1_Init 2 */
 
   /* USER CODE END ADC1_Init 2 */
+
+}
+
+/**
+  * @brief DAC Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_DAC_Init(void)
+{
+
+  /* USER CODE BEGIN DAC_Init 0 */
+
+  /* USER CODE END DAC_Init 0 */
+
+  DAC_ChannelConfTypeDef sConfig = {0};
+
+  /* USER CODE BEGIN DAC_Init 1 */
+
+  /* USER CODE END DAC_Init 1 */
+
+  /** DAC Initialization
+  */
+  hdac.Instance = DAC;
+  if (HAL_DAC_Init(&hdac) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** DAC channel OUT1 config
+  */
+  sConfig.DAC_Trigger = DAC_TRIGGER_NONE;
+  sConfig.DAC_OutputBuffer = DAC_OUTPUTBUFFER_ENABLE;
+  if (HAL_DAC_ConfigChannel(&hdac, &sConfig, DAC_CHANNEL_1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN DAC_Init 2 */
+
+  /* USER CODE END DAC_Init 2 */
 
 }
 
