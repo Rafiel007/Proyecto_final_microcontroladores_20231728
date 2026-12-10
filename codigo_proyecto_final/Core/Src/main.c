@@ -18,7 +18,6 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
-#include "stm32f3xx_hal_conf.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -36,10 +35,14 @@
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 
-#define TRIGG_Pin GPIO_PIN_0
-#define TRIGG_GPIO_Port GPIOC
-#define ECHO_Pin GPIO_PIN_1
-#define ECHO_GPIO_Port GPIOC
+
+
+
+#define UMBRAL_MIN_CM   5.0f
+#define UMBRAL_MAX_CM   400.0f
+
+#define HISTERESIS_UMBRAL_CM      3.0f
+#define INTERVALO_PARPADEO_MS     400U
 
 #define NTC_R_FIJA_OHM            10000.0f
 #define NTC_R0_OHM                10000.0f
@@ -84,6 +87,7 @@ static void MX_TIM6_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
 volatile uint16_t adc_buffer[2] =  {0U};
 volatile uint8_t adc_listo = 0U;
 uint32_t ultimo_envio_uart = 0;
@@ -103,6 +107,14 @@ static uint32_t ultimo_tick_ultrasonido = 0U;
 static uint8_t fallos_ultrasonico = 0U;
 static uint8_t alerta_sensor_activa = 0U;
 
+static float umbral_distancia_cm = 50.0f;
+
+static float umbral_porcentaje = 0.0f;
+
+
+
+
+//tiempo en microsegundo de sensor ultrasonico
 static uint16_t TIM6_LeerMicros(void)
 {
   return (uint16_t)__HAL_TIM_GET_COUNTER(&htim6);
@@ -162,6 +174,7 @@ static uint8_t Ultrasonido_MedirCm(float *dist_out_cm)
   return 1U;
 }
 
+//temperatura NTC
 static void Ultrasonido_ActualizarNoBloqueante(uint32_t ahora_ms)
 {
   if ((ahora_ms - ultimo_tick_ultrasonido) < INTERVALO_ULTRASONIDO_MS)
@@ -236,6 +249,98 @@ static void Temp_NTC_ActualizarNoBloqueante(uint32_t ahora_ms)
 }
 
 
+static float Potenciometro_AUmbralCm(uint32_t raw_adc)
+{
+  if (raw_adc > 4095U)
+  {
+    raw_adc = 4095U;
+  }
+  float norm = (float)raw_adc / 4095.0f;
+  return UMBRAL_MIN_CM + (norm * (UMBRAL_MAX_CM - UMBRAL_MIN_CM));
+}
+
+
+static uint8_t alarma_activa = 0U;
+static uint32_t ultimo_tick_alarma = 0U;
+static uint8_t estado_pin_alarma = 0U;
+
+static void Alarma_EscribirPin(uint8_t encendida)
+{
+  estado_pin_alarma = (encendida != 0U) ? 1U : 0U;
+  HAL_GPIO_WritePin(ALARM_GPIO_Port, ALARM_Pin, (estado_pin_alarma != 0U) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+static void Alarma_ActualizarNoBloqueante(uint32_t ahora_ms)
+{
+  if (alerta_sensor_activa != 0U)
+  {
+    alarma_activa = 1U;
+    Alarma_EscribirPin(1U);
+    return;
+  }
+
+  if (distancia_valida != 0U)
+  {
+    if (alarma_activa == 0U)
+    {
+      if (ultima_distancia_cm <= umbral_distancia_cm)
+      {
+        alarma_activa = 1U;
+        ultimo_tick_alarma = ahora_ms;
+        Alarma_EscribirPin(1U);
+      }
+    }
+    else
+    {
+      if (ultima_distancia_cm > (umbral_distancia_cm + HISTERESIS_UMBRAL_CM))
+      {
+        alarma_activa = 0U;
+        Alarma_EscribirPin(0U);
+      }
+    }
+  }
+  else
+  {
+    alarma_activa = 0U;
+    Alarma_EscribirPin(0U);
+  }
+
+  if ((alarma_activa != 0U) && (alerta_sensor_activa == 0U))
+  {
+    if ((ahora_ms - ultimo_tick_alarma) >= INTERVALO_PARPADEO_MS)
+    {
+      ultimo_tick_alarma = ahora_ms;
+      Alarma_EscribirPin((uint8_t)(estado_pin_alarma ^ 1U));
+    }
+  }
+}
+
+static float UmbralCm_APorcentaje(float umbral_cm)
+{
+  float rango = UMBRAL_MAX_CM - UMBRAL_MIN_CM;
+  if (rango <= 0.0f)
+  {
+    return 0.0f;
+  }
+
+  float pct = ((umbral_cm - UMBRAL_MIN_CM) / rango) * 100.0f;
+
+  if (pct < 0.0f)
+  {
+    pct = 0.0f;
+  }
+  else if (pct > 100.0f)
+  {
+    pct = 100.0f;
+  }
+  return pct;
+}
+static void Umbral_Actualizar(void)
+{
+  umbral_distancia_cm = Potenciometro_AUmbralCm(valor_crudo_umbral);
+  umbral_porcentaje = UmbralCm_APorcentaje(umbral_distancia_cm);
+}
+
 
 /* USER CODE END 0 */
 
@@ -292,7 +397,10 @@ int main(void)
 
     Temp_NTC_ActualizarNoBloqueante(ahora);
     Ultrasonido_ActualizarNoBloqueante(ahora);
-     
+    Umbral_Actualizar();
+    Alarma_ActualizarNoBloqueante(ahora);
+
+    
 
     if ((ahora - ultimo_envio_uart) >= 1000U)
     {
@@ -300,21 +408,26 @@ int main(void)
       char msg[96];
       int temp_entera = (int)ultima_temp_c;
       int temp_dec = (int)((ultima_temp_c - (float)temp_entera) * 10.0f);
+      int pct_entero = (int)umbral_porcentaje;
+      int pct_dec = (int)((umbral_porcentaje - (float)pct_entero) * 10.0f);
+
+    if (pct_dec < 0) pct_dec = -pct_dec;
+
       if (temp_dec < 0) temp_dec = -temp_dec;
 
       if (distancia_valida != 0U)
       {
         int dist_entera = (int)ultima_distancia_cm;
         int dist_dec = (int)((ultima_distancia_cm - (float)dist_entera) * 10.0f);
-        snprintf(msg, sizeof(msg), "T:%d.%dC | Dist:%d.%dcm | Pot:%lu | NTC:%lu\r\n",
+        snprintf(msg, sizeof(msg), "T:%d.%dC | Dist:%d.%dcm | Pot:%lu | NTC:%lu | Umbral:%d.%d%%\r\n",
                  temp_entera, temp_dec, dist_entera, dist_dec,
-                 (unsigned long)valor_crudo_umbral, (unsigned long)valor_crudo_temperatura);
+                 (unsigned long)valor_crudo_umbral, (unsigned long)valor_crudo_temperatura, pct_entero, pct_dec);
       }
       else
       {
-        snprintf(msg, sizeof(msg), "T:%d.%dC | Dist:SIN_ECO | Pot:%lu | NTC:%lu\r\n",
+        snprintf(msg, sizeof(msg), "T:%d.%dC | Dist:SIN_ECO | Pot:%lu | NTC:%lu | Umbral:%d.%d%%\r\n",
                  temp_entera, temp_dec,
-                 (unsigned long)valor_crudo_umbral, (unsigned long)valor_crudo_temperatura);
+                 (unsigned long)valor_crudo_umbral, (unsigned long)valor_crudo_temperatura, pct_entero, pct_dec);
       }
       HAL_UART_Transmit(&huart2, (uint8_t *)msg, (uint16_t)strlen(msg), 100);
     }
@@ -548,7 +661,7 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(TRIGG_GPIO_Port, TRIGG_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOC, TRIGG_Pin|ALARM_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_RESET);
@@ -559,12 +672,12 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(B1_GPIO_Port, &GPIO_InitStruct);
 
-  /*Configure GPIO pin : TRIGG_Pin */
-  GPIO_InitStruct.Pin = TRIGG_Pin;
+  /*Configure GPIO pins : TRIGG_Pin ALARM_Pin */
+  GPIO_InitStruct.Pin = TRIGG_Pin|ALARM_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(TRIGG_GPIO_Port, &GPIO_InitStruct);
+  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
   /*Configure GPIO pin : ECHO_Pin */
   GPIO_InitStruct.Pin = ECHO_Pin;
