@@ -23,6 +23,7 @@
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 
 /* USER CODE END Includes */
 
@@ -34,6 +35,22 @@
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 
+#define TRIGG_Pin GPIO_PIN_0
+#define TRIGG_GPIO_Port GPIOC
+#define ECHO_Pin GPIO_PIN_1
+#define ECHO_GPIO_Port GPIOC
+
+#define NTC_R_FIJA_OHM            10000.0f
+#define NTC_R0_OHM                10000.0f
+#define NTC_T0_K                  298.15f
+#define NTC_BETA_K                3950.0f
+#define TEMP_FALLBACK_C           20.0f
+
+#define INTERVALO_TEMP_MS         1000U
+#define INTERVALO_ULTRASONIDO_MS  150U
+#define TIMEOUT_ECHO_US           25000U
+#define MAX_FALLOS_ULTRASONIDO    5U
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -44,6 +61,8 @@
 /* Private variables ---------------------------------------------------------*/
 ADC_HandleTypeDef hadc1;
 DMA_HandleTypeDef hdma_adc1;
+
+TIM_HandleTypeDef htim6;
 
 UART_HandleTypeDef huart2;
 
@@ -57,18 +76,161 @@ static void MX_GPIO_Init(void);
 static void MX_DMA_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_ADC1_Init(void);
+static void MX_TIM6_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-uint16_t adc_buffer[2];
+volatile uint16_t adc_buffer[2];
 uint32_t ultimo_envio_uart = 0;
-uint32_t valor_adc1 = 0;
-uint32_t valor_adc2 = 0;
+uint32_t valor_crudo_umbral = 0;
+uint32_t valor_crudo_temperatura = 0;
 
 uint32_t tiempo_actual = 0;
+
+extern TIM_HandleTypeDef htim6;
+
+static float ultima_temp_c = TEMP_FALLBACK_C;
+static uint32_t ultimo_tick_temp = 0U;
+
+static float ultima_distancia_cm = -1.0f;
+static uint8_t distancia_valida = 0U;
+static uint32_t ultimo_tick_ultrasonido = 0U;
+static uint8_t fallos_ultrasonico = 0U;
+static uint8_t alerta_sensor_activa = 0U;
+
+static uint16_t TIM6_LeerMicros(void)
+{
+  return (uint16_t)__HAL_TIM_GET_COUNTER(&htim6);
+}
+
+static uint16_t TIM6_DeltaMicros(uint16_t inicio, uint16_t fin)
+{
+  /* Resta segura en contador ascendente de 16 bits (ARR = 65535) */
+  return (uint16_t)(fin - inicio);
+}
+
+static uint8_t Ultrasonido_MedirCm(float *dist_out_cm)
+{
+  // Pulso de disparo de 10µs
+  HAL_GPIO_WritePin(TRIGG_GPIO_Port, TRIGG_Pin, GPIO_PIN_RESET);
+  uint16_t t0 = TIM6_LeerMicros();
+  while (TIM6_DeltaMicros(t0, TIM6_LeerMicros()) < 2U) {}
+
+  HAL_GPIO_WritePin(TRIGG_GPIO_Port, TRIGG_Pin, GPIO_PIN_SET);
+  t0 = TIM6_LeerMicros();
+  while (TIM6_DeltaMicros(t0, TIM6_LeerMicros()) < 10U) {}
+  HAL_GPIO_WritePin(TRIGG_GPIO_Port, TRIGG_Pin, GPIO_PIN_RESET);
+
+ 
+  uint16_t inicio_espera = TIM6_LeerMicros();
+  while (HAL_GPIO_ReadPin(ECHO_GPIO_Port, ECHO_Pin) == GPIO_PIN_RESET)
+  {
+    if (TIM6_DeltaMicros(inicio_espera, TIM6_LeerMicros()) > TIMEOUT_ECHO_US)
+    {
+      return 0U;
+    }
+  }
+
+  // se mide ancho de pulso ECHO (timeout 25 ms)
+  uint16_t inicio_pulso = TIM6_LeerMicros();
+  while (HAL_GPIO_ReadPin(ECHO_GPIO_Port, ECHO_Pin) == GPIO_PIN_SET)
+  {
+    if (TIM6_DeltaMicros(inicio_pulso, TIM6_LeerMicros()) > TIMEOUT_ECHO_US)
+    {
+      return 0U;
+    }
+  }
+
+  uint16_t ancho_us = TIM6_DeltaMicros(inicio_pulso, TIM6_LeerMicros());
+  float tiempo_s = (float)ancho_us * 1e-6f;
+
+  // Velocidad del sonido compensada por temperatura: v = 331.3 + 0.606 * T(°C) 
+  float vel_cm_por_s = (331.3f + (0.606f * ultima_temp_c)) * 100.0f;
+  float distancia = (tiempo_s * vel_cm_por_s) * 0.5f;
+
+  if (distancia < 2.0f || distancia > 400.0f)
+  {
+    return 0U;
+  }
+
+  *dist_out_cm = distancia;
+  return 1U;
+}
+
+static void Ultrasonido_ActualizarNoBloqueante(uint32_t ahora_ms)
+{
+  if ((ahora_ms - ultimo_tick_ultrasonido) < INTERVALO_ULTRASONIDO_MS)
+  {
+    return;
+  }
+  ultimo_tick_ultrasonido = ahora_ms;
+
+  float lectura_cm = 0.0f;
+  if (Ultrasonido_MedirCm(&lectura_cm) != 0U)
+  {
+    ultima_distancia_cm = lectura_cm;
+    distancia_valida = 1U;
+    fallos_ultrasonico = 0U;
+    alerta_sensor_activa = 0U;
+    HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_RESET);
+  }
+  else
+  {
+    distancia_valida = 0U;
+    if (fallos_ultrasonico < 255U)
+    {
+      fallos_ultrasonico++;
+    }
+
+    if (fallos_ultrasonico >= MAX_FALLOS_ULTRASONIDO)
+    {
+      alerta_sensor_activa = 1U;
+      HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_SET);
+    }
+  }
+}
+
+static float NTC_RawACelsius(uint32_t raw_adc)
+{
+  if (raw_adc == 0U)
+  {
+    raw_adc = 1U;
+  }
+  else if (raw_adc >= 4095U)
+  {
+    raw_adc = 4094U;
+  }
+
+  float frac = (float)raw_adc / 4095.0f;
+
+  
+  float r_ntc = NTC_R_FIJA_OHM * (frac / (1.0f - frac));
+  float inv_t = (1.0f / NTC_T0_K) + ((1.0f / NTC_BETA_K) * logf(r_ntc / NTC_R0_OHM));
+  float temp_c = (1.0f / inv_t) - 273.15f;
+
+  if (temp_c < -40.0f || temp_c > 125.0f)
+  {
+    return TEMP_FALLBACK_C;
+  }
+  return temp_c;
+}
+
+static void Temp_NTC_ActualizarNoBloqueante(uint32_t ahora_ms)
+{
+  if ((ahora_ms - ultimo_tick_temp) < INTERVALO_TEMP_MS)
+  {
+    return;
+  }
+  ultimo_tick_temp = ahora_ms;
+
+
+  valor_crudo_umbral = adc_buffer[0];
+  valor_crudo_temperatura = adc_buffer[1];
+  ultima_temp_c = NTC_RawACelsius(valor_crudo_temperatura);
+}
 
 /* USER CODE END 0 */
 
@@ -104,7 +266,11 @@ int main(void)
   MX_DMA_Init();
   MX_USART2_UART_Init();
   MX_ADC1_Init();
+  MX_TIM6_Init();
   /* USER CODE BEGIN 2 */
+
+  HAL_TIM_Base_Start(&htim6);
+ HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED);
 
   const char *msg_inicio = "\r\n********* placa en funcionamiento *********\r\n";
   HAL_UART_Transmit(&huart2, (uint8_t *)msg_inicio, strlen(msg_inicio), 100);
@@ -115,28 +281,37 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-    if ((HAL_GetTick() - ultimo_envio_uart) >= 500U)
+     
+    uint32_t ahora = HAL_GetTick();
+
+    Temp_NTC_ActualizarNoBloqueante(ahora);
+    Ultrasonido_ActualizarNoBloqueante(ahora);
+     
+     HAL_ADC_Start_DMA(&hadc1, (uint32_t *)adc_buffer, 2);
+
+    if ((ahora - ultimo_envio_uart) >= 1000U)
     {
-      HAL_ADC_Start_DMA(&hadc1, (uint32_t *)adc_buffer, 2);
-      
-      ultimo_envio_uart = HAL_GetTick();
-      HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
-          valor_adc1 = adc_buffer[0];
-          valor_adc2 = adc_buffer[1];
-        for (int i = 0; i < 2; i++)
-        {
-          char msg[50];
-          int len = snprintf(msg, sizeof(msg), "Valor ADC[%d]: %u\r\n", i, adc_buffer[i]);
-          
-          if (len > 0)
-          {
-            HAL_UART_Transmit(&huart2, (uint8_t *)msg, (uint16_t)len, 100);
-          }
-        }
-      
-    
-      
-      
+      ultimo_envio_uart = ahora;
+      char msg[96];
+      int temp_entera = (int)ultima_temp_c;
+      int temp_dec = (int)((ultima_temp_c - (float)temp_entera) * 10.0f);
+      if (temp_dec < 0) temp_dec = -temp_dec;
+
+      if (distancia_valida != 0U)
+      {
+        int dist_entera = (int)ultima_distancia_cm;
+        int dist_dec = (int)((ultima_distancia_cm - (float)dist_entera) * 10.0f);
+        snprintf(msg, sizeof(msg), "T:%d.%dC | Dist:%d.%dcm | Pot:%lu | NTC:%lu\r\n",
+                 temp_entera, temp_dec, dist_entera, dist_dec,
+                 (unsigned long)valor_crudo_umbral, (unsigned long)valor_crudo_temperatura);
+      }
+      else
+      {
+        snprintf(msg, sizeof(msg), "T:%d.%dC | Dist:SIN_ECO | Pot:%lu | NTC:%lu\r\n",
+                 temp_entera, temp_dec,
+                 (unsigned long)valor_crudo_umbral, (unsigned long)valor_crudo_temperatura);
+      }
+      HAL_UART_Transmit(&huart2, (uint8_t *)msg, (uint16_t)strlen(msg), 100);
     }
         
         
@@ -261,6 +436,44 @@ static void MX_ADC1_Init(void)
 }
 
 /**
+  * @brief TIM6 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM6_Init(void)
+{
+
+  /* USER CODE BEGIN TIM6_Init 0 */
+
+  /* USER CODE END TIM6_Init 0 */
+
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+
+  /* USER CODE BEGIN TIM6_Init 1 */
+
+  /* USER CODE END TIM6_Init 1 */
+  htim6.Instance = TIM6;
+  htim6.Init.Prescaler = 64-1;
+  htim6.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim6.Init.Period = 65535;
+  htim6.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim6) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim6, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM6_Init 2 */
+
+  /* USER CODE END TIM6_Init 2 */
+
+}
+
+/**
   * @brief USART2 Initialization Function
   * @param None
   * @retval None
@@ -330,6 +543,9 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(TRIGG_GPIO_Port, TRIGG_Pin, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin : B1_Pin */
@@ -337,6 +553,19 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(B1_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : TRIGG_Pin */
+  GPIO_InitStruct.Pin = TRIGG_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(TRIGG_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : ECHO_Pin */
+  GPIO_InitStruct.Pin = ECHO_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(ECHO_GPIO_Port, &GPIO_InitStruct);
 
   /*Configure GPIO pin : LED_Pin */
   GPIO_InitStruct.Pin = LED_Pin;

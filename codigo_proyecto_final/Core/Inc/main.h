@@ -59,6 +59,10 @@ void Error_Handler(void);
 /* Private defines -----------------------------------------------------------*/
 #define B1_Pin GPIO_PIN_13
 #define B1_GPIO_Port GPIOC
+#define TRIGG_Pin GPIO_PIN_0
+#define TRIGG_GPIO_Port GPIOC
+#define ECHO_Pin GPIO_PIN_1
+#define ECHO_GPIO_Port GPIOC
 #define UMBRAL_Pin GPIO_PIN_0
 #define UMBRAL_GPIO_Port GPIOA
 #define USART_TX_Pin GPIO_PIN_2
