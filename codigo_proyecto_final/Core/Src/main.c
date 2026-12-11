@@ -14,11 +14,11 @@
   * If no LICENSE file comes with this software, it is provided AS-IS.
   *
   ******************************************************************************
-  */
+  
 
 
 /*link de github: https://github.com/Rafiel007/Proyecto_final_microcontroladores_20231728.git*/
-
+/*link de video: https://youtu.be/Qm9jwOJWbgo*/
 
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
@@ -58,8 +58,8 @@
 #define TIMEOUT_ECHO_US           25000U
 #define MAX_FALLOS_ULTRASONIDO    5U
 
-#define DAC_DIST_MIN_CM   2.0f
-#define DAC_DIST_MAX_CM   200.0f
+#define DAC_DIST_MIN_CM   5.0f
+#define DAC_DIST_MAX_CM   400.0f
 
 /* USER CODE END PD */
 
@@ -86,8 +86,6 @@ static volatile uint8_t ic_esperando_bajada = 0U;
 static volatile uint32_t ancho_pulso_us = 0U;
 static volatile uint8_t eco_capturado_listo = 0U;
 
-static uint8_t eco_esperando_respuesta = 0U;
-static uint32_t tick_disparo_eco_ms = 0U;
 
 /* USER CODE END PV */
 
