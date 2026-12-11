@@ -15,10 +15,14 @@
   *
   ******************************************************************************
   */
+
+
+/*link de github: https://github.com/Rafiel007/Proyecto_final_microcontroladores_20231728.git*/
+
+
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
-#include "stm32f3xx_hal_dac.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -70,11 +74,20 @@ DMA_HandleTypeDef hdma_adc1;
 
 DAC_HandleTypeDef hdac;
 
+TIM_HandleTypeDef htim1;
 TIM_HandleTypeDef htim6;
 
 UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
+
+static volatile uint32_t ic_t_subida = 0U;
+static volatile uint8_t ic_esperando_bajada = 0U;
+static volatile uint32_t ancho_pulso_us = 0U;
+static volatile uint8_t eco_capturado_listo = 0U;
+
+static uint8_t eco_esperando_respuesta = 0U;
+static uint32_t tick_disparo_eco_ms = 0U;
 
 /* USER CODE END PV */
 
@@ -86,6 +99,7 @@ static void MX_USART2_UART_Init(void);
 static void MX_ADC1_Init(void);
 static void MX_TIM6_Init(void);
 static void MX_DAC_Init(void);
+static void MX_TIM1_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -153,7 +167,7 @@ static uint8_t Ultrasonido_MedirCm(float *dist_out_cm)
     }
   }
 
-  // se mide ancho de pulso ECHO (timeout 25 ms)
+  // se mide ancho de pulso ECHO 
   uint16_t inicio_pulso = TIM6_LeerMicros();
   while (HAL_GPIO_ReadPin(ECHO_GPIO_Port, ECHO_Pin) == GPIO_PIN_SET)
   {
@@ -369,12 +383,7 @@ static void DAC_ActualizarDistancia(void)
 
   if (distancia_valida != 0U)
   {
-    /* Ejemplo mapeando de 2.0 cm a 200.0 cm -> 0 a 4095 (12 bits) */
-    float dist_lim = ultima_distancia_cm;
-    if (dist_lim < UMBRAL_MIN_CM)   dist_lim = UMBRAL_MIN_CM;
-    if (dist_lim > UMBRAL_MAX_CM) dist_lim = UMBRAL_MAX_CM;
-
-    valor_dac = (uint16_t)(((dist_lim - UMBRAL_MIN_CM) / (UMBRAL_MAX_CM - UMBRAL_MIN_CM)) * 4095.0f);
+    valor_dac = Distancia_ADac12Bits(ultima_distancia_cm);
   }
 
   HAL_DAC_SetValue(&hdac, DAC_CHANNEL_1, DAC_ALIGN_12B_R, valor_dac);
@@ -417,6 +426,7 @@ int main(void)
   MX_ADC1_Init();
   MX_TIM6_Init();
   MX_DAC_Init();
+  MX_TIM1_Init();
   /* USER CODE BEGIN 2 */
 
   HAL_TIM_Base_Start(&htim6);
@@ -427,6 +437,7 @@ int main(void)
   const char *msg_inicio = "\r\n********* placa en funcionamiento *********\r\n";
   HAL_UART_Transmit(&huart2, (uint8_t *)msg_inicio, strlen(msg_inicio), 100);
 
+  HAL_TIM_IC_Start_IT(&htim1, TIM_CHANNEL_2);
   
   /* USER CODE END 2 */
 
@@ -439,44 +450,49 @@ int main(void)
 
     Temp_NTC_ActualizarNoBloqueante(ahora);
     Ultrasonido_ActualizarNoBloqueante(ahora);
-    
-    DAC_ActualizarDistancia();
-    Distancia_ADac12Bits(ultima_distancia_cm);
-
     Umbral_Actualizar();
     Alarma_ActualizarNoBloqueante(ahora);
+    DAC_ActualizarDistancia();
 
-
-    if ((ahora - ultimo_envio_uart) >= 1000U)
+   if ((ahora - ultimo_envio_uart) >= 1000U)
     {
       ultimo_envio_uart = ahora;
-      char msg[96];
+      char msg[112];
+
       int temp_entera = (int)ultima_temp_c;
       int temp_dec = (int)((ultima_temp_c - (float)temp_entera) * 10.0f);
-      int pct_entero = (int)umbral_porcentaje;
-      int pct_dec = (int)((umbral_porcentaje - (float)pct_entero) * 10.0f);
-
-    if (pct_dec < 0) pct_dec = -pct_dec;
-
       if (temp_dec < 0) temp_dec = -temp_dec;
+
+      int pot_entero = (int)umbral_porcentaje;
+      int pot_dec = (int)((umbral_porcentaje - (float)pot_entero) * 10.0f);
+      if (pot_dec < 0) pot_dec = -pot_dec;
+
+      int umb_entera = (int)umbral_distancia_cm;
+      int umb_dec = (int)((umbral_distancia_cm - (float)umb_entera) * 10.0f);
+      if (umb_dec < 0) umb_dec = -umb_dec;
 
       if (distancia_valida != 0U)
       {
         int dist_entera = (int)ultima_distancia_cm;
         int dist_dec = (int)((ultima_distancia_cm - (float)dist_entera) * 10.0f);
-        snprintf(msg, sizeof(msg), "T:%d.%dC | Dist:%d.%dcm | Pot:%lu | NTC:%lu | Umbral:%d.%d%%\r\n",
-                 temp_entera, temp_dec, dist_entera, dist_dec,
-                 (unsigned long)valor_crudo_umbral, (unsigned long)valor_crudo_temperatura, pct_entero, pct_dec);
+        if (dist_dec < 0) dist_dec = -dist_dec;
+
+        snprintf(msg, sizeof(msg), "T:%d.%dC | Dist:%d.%dcm | Umb:%d.%dcm | Pot:%d.%d%%\r\n",
+                 temp_entera, temp_dec,
+                 dist_entera, dist_dec,
+                 umb_entera, umb_dec,
+                 pot_entero, pot_dec);
       }
       else
       {
-        snprintf(msg, sizeof(msg), "T:%d.%dC | Dist:SIN_ECO | Pot:%lu | NTC:%lu | Umbral:%d.%d%%\r\n",
+        snprintf(msg, sizeof(msg), "T:%d.%dC | Dist:SIN_ECO | Umb:%d.%dcm | Pot:%d.%d%%\r\n",
                  temp_entera, temp_dec,
-                 (unsigned long)valor_crudo_umbral, (unsigned long)valor_crudo_temperatura, pct_entero, pct_dec);
+                 umb_entera, umb_dec,
+                 pot_entero, pot_dec);
       }
+
       HAL_UART_Transmit(&huart2, (uint8_t *)msg, (uint16_t)strlen(msg), 100);
     }
-        
         
 
     /* USER CODE END WHILE */
@@ -523,7 +539,8 @@ void SystemClock_Config(void)
   {
     Error_Handler();
   }
-  PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_ADC1;
+  PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_TIM1|RCC_PERIPHCLK_ADC1;
+  PeriphClkInit.Tim1ClockSelection = RCC_TIM1CLK_HCLK;
   PeriphClkInit.Adc1ClockSelection = RCC_ADC1PLLCLK_DIV1;
 
   if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK)
@@ -635,6 +652,66 @@ static void MX_DAC_Init(void)
   /* USER CODE BEGIN DAC_Init 2 */
 
   /* USER CODE END DAC_Init 2 */
+
+}
+
+/**
+  * @brief TIM1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM1_Init(void)
+{
+
+  /* USER CODE BEGIN TIM1_Init 0 */
+
+  /* USER CODE END TIM1_Init 0 */
+
+  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+  TIM_IC_InitTypeDef sConfigIC = {0};
+
+  /* USER CODE BEGIN TIM1_Init 1 */
+
+  /* USER CODE END TIM1_Init 1 */
+  htim1.Instance = TIM1;
+  htim1.Init.Prescaler = 64-1;
+  htim1.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim1.Init.Period = 65535;
+  htim1.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim1.Init.RepetitionCounter = 0;
+  htim1.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+  if (HAL_TIM_ConfigClockSource(&htim1, &sClockSourceConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_TIM_IC_Init(&htim1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterOutputTrigger2 = TIM_TRGO2_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim1, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sConfigIC.ICPolarity = TIM_INPUTCHANNELPOLARITY_RISING;
+  sConfigIC.ICSelection = TIM_ICSELECTION_DIRECTTI;
+  sConfigIC.ICPrescaler = TIM_ICPSC_DIV1;
+  sConfigIC.ICFilter = 0;
+  if (HAL_TIM_IC_ConfigChannel(&htim1, &sConfigIC, TIM_CHANNEL_2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM1_Init 2 */
+
+  /* USER CODE END TIM1_Init 2 */
 
 }
 
@@ -764,12 +841,6 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
-  /*Configure GPIO pin : ECHO_Pin */
-  GPIO_InitStruct.Pin = ECHO_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  HAL_GPIO_Init(ECHO_GPIO_Port, &GPIO_InitStruct);
-
   /*Configure GPIO pin : LED_Pin */
   GPIO_InitStruct.Pin = LED_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
@@ -793,6 +864,41 @@ void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
     adc_listo = 1U;
   }
   /* USER CODE END ADC_Callback */
+}
+
+void HAL_TIM_IC_CaptureCallback(TIM_HandleTypeDef *htim)
+{
+  if ((htim->Instance == TIM1) && (htim->Channel == HAL_TIM_ACTIVE_CHANNEL_2))
+  {
+    uint32_t captura = HAL_TIM_ReadCapturedValue(htim, TIM_CHANNEL_2);
+    TIM_IC_InitTypeDef sConfigIC = {0};
+
+    if (ic_esperando_bajada == 0U)
+    {
+      ic_t_subida = captura;
+      ic_esperando_bajada = 1U;
+
+      sConfigIC.ICPolarity = TIM_INPUTCHANNELPOLARITY_FALLING;
+      sConfigIC.ICSelection = TIM_ICSELECTION_DIRECTTI;
+      sConfigIC.ICPrescaler = TIM_ICPSC_DIV1;
+      sConfigIC.ICFilter = 4U;
+      (void)HAL_TIM_IC_ConfigChannel(htim, &sConfigIC, TIM_CHANNEL_2);
+      (void)HAL_TIM_IC_Start_IT(htim, TIM_CHANNEL_2);
+    }
+    else
+    {
+      ancho_pulso_us = (uint16_t)(captura - ic_t_subida);
+      eco_capturado_listo = 1U;
+      ic_esperando_bajada = 0U;
+
+      sConfigIC.ICPolarity = TIM_INPUTCHANNELPOLARITY_RISING;
+      sConfigIC.ICSelection = TIM_ICSELECTION_DIRECTTI;
+      sConfigIC.ICPrescaler = TIM_ICPSC_DIV1;
+      sConfigIC.ICFilter = 4U;
+      (void)HAL_TIM_IC_ConfigChannel(htim, &sConfigIC, TIM_CHANNEL_2);
+      (void)HAL_TIM_IC_Start_IT(htim, TIM_CHANNEL_2);
+    }
+  }
 }
 
 /* USER CODE END 4 */
